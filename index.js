@@ -49,11 +49,12 @@ let lastQrData = null;
 let isRecovering = false; // قفل لمنع استعادة متعددة في نفس الوقت
 
 const AUTH_PATH = path.join(__dirname, '.wwebjs_auth');
+const SESSION_ID = String(process.env.WHATSAPP_SESSION_ID || 'whatsapp-session').replace(/[^a-zA-Z0-9_-]/g, '') || 'whatsapp-session';
 const INIT_TIMEOUT_MS = 180000; // 3 دقائق كحد أقصى لانتظار QR أو ready بدلاً من 90 ثانية
 const BROWSER_RECYCLE_MS = 24 * 60 * 60 * 1000;
 const BROWSER_RSS_CHECK_MS = 10 * 60 * 1000;
 const BROWSER_RSS_LIMIT_MB = 1400;
-const LOCK_PATH = path.join(__dirname, '.massar-whatsapp.lock');
+const LOCK_PATH = path.join(__dirname, `.massar-whatsapp-${SESSION_ID}.lock`);
 let initTimer = null;
 
 // كاش Chrome المؤقت فقط. IndexedDB فيه الجلسة، ومسحه بيفرض مزامنة كاملة أو تسجيل خروج.
@@ -65,7 +66,7 @@ const DISPOSABLE_CACHE_DIRS = [
 ];
 
 function pruneBrowserCaches() {
-  const profile = path.join(AUTH_PATH, 'session-whatsapp-session', 'Default');
+  const profile = path.join(AUTH_PATH, `session-${SESSION_ID}`, 'Default');
   for (const dir of DISPOSABLE_CACHE_DIRS) {
     fs.rmSync(path.join(profile, dir), { recursive: true, force: true });
   }
@@ -172,7 +173,7 @@ function browserPid(activeClient) {
 
 function createClient() {
   const newClient = new Client({
-    authStrategy: new LocalAuth({ clientId: "whatsapp-session" }),
+    authStrategy: new LocalAuth({ clientId: SESSION_ID }),
     authTimeoutMs: 180000, // منع خطأ المهلة 30000ms في سيرفرات الـ VPS
     takeoverOnConflict: true,
     takeoverTimeoutMs: 0,
@@ -405,6 +406,7 @@ process.on('SIGTERM', () => {
 // أول تشغيل
 // ============================================================
 takeSingleInstanceLock();
+console.log(`[STARTUP] WhatsApp session "${SESSION_ID}"`);
 pruneBrowserCaches();
 client = createClient();
 console.log('[STARTUP] Client created. Calling initialize()...');
@@ -605,5 +607,5 @@ app.post('/disconnect', async (req, res) => {
 
 const PORT = process.env.PORT || 4002;
 app.listen(PORT, () => {
-  console.log('Express server listening on port', PORT);
+  console.log(`Express server listening on port ${PORT} (session ${SESSION_ID})`);
 });
