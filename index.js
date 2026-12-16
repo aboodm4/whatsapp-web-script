@@ -46,6 +46,9 @@ app.use((req, res, next) => {
 // ============================================================
 let client = null;
 let lastQrData = null;
+let loadingPercent = null;
+let loadingMessage = null;
+let isAuthenticated = false;
 let isRecovering = false; // قفل لمنع استعادة متعددة في نفس الوقت
 
 const AUTH_PATH = path.join(__dirname, '.wwebjs_auth');
@@ -236,6 +239,16 @@ function chromeUserDataDir(pid) {
   }
 }
 
+function cleanStaleProfileLocks() {
+  for (const name of ['SingletonLock', 'SingletonCookie', 'SingletonSocket']) {
+    try {
+      fs.rmSync(path.join(SESSION_AUTH_PATH, name), { force: true });
+    } catch {
+      // تجاهل أي خطأ في حال عدم وجود الملف
+    }
+  }
+}
+
 function reapOrphanBrowsers() {
   const expected = new Set(sessionUserDataDirs());
   const live = new Set(processTree(browserPid(client)).map((proc) => proc.pid));
@@ -292,7 +305,11 @@ function createClient(generation) {
   });
 
   newClient.on('loading_screen', (percent, message) => {
+    if (!isCurrent()) return;
     console.log(`[LOADING] ${percent}% - ${message}`);
+    const parsed = Number(percent);
+    loadingPercent = Number.isFinite(parsed) ? parsed : null;
+    loadingMessage = message ? String(message) : null;
   });
 
   newClient.on('qr', (qr) => {
@@ -301,6 +318,9 @@ function createClient(generation) {
     qrcodeTerminal.generate(qr, { small: true });
     lastQrData = qr;
     isRecovering = false;
+    loadingPercent = null;
+    loadingMessage = null;
+    isAuthenticated = false;
     // QR ظهر — لغي التايم آوت
     clearInitTimeout();
   });
@@ -308,6 +328,10 @@ function createClient(generation) {
   newClient.on('authenticated', () => {
     if (!isCurrent()) return;
     console.log('[AUTH] Client authenticated successfully.');
+    isAuthenticated = true;
+    if (loadingPercent === null || loadingPercent < 100) {
+      loadingPercent = 100;
+    }
   });
 
   newClient.on('ready', () => {
@@ -315,6 +339,9 @@ function createClient(generation) {
     console.log('[OK] WhatsApp client is ready and connected!');
     lastQrData = null;
     isRecovering = false;
+    loadingPercent = null;
+    loadingMessage = null;
+    isAuthenticated = true;
     memoryStrikes = 0;
     watchdogStrikes = 0;
     memoryWatchNotBefore = Date.now() + BROWSER_SETTLE_MS;
@@ -436,6 +463,9 @@ async function recoverSession(forceClean = false) {
   isRecovering = true;
   const generation = ++clientGeneration;
   lastQrData = null;
+  loadingPercent = null;
+  loadingMessage = null;
+  isAuthenticated = false;
   memoryStrikes = 0;
   watchdogStrikes = 0;
   clearInitTimeout();
@@ -456,6 +486,7 @@ async function recoverSession(forceClean = false) {
   }
   killProcessTree(orphanPid);
   reapOrphanBrowsers();
+  cleanStaleProfileLocks();
 
   // مسح مجلد هذه الجلسة فقط إذا طُلب صراحة (عند تسجيل الخروج المتعمد أو auth_failure)
   if (forceClean && fs.existsSync(SESSION_AUTH_PATH)) {
@@ -475,6 +506,7 @@ async function recoverSession(forceClean = false) {
     if (generation !== clientGeneration || shuttingDown) return;
     try {
       reapOrphanBrowsers();
+  cleanStaleProfileLocks();
       client = createClient(generation);
       console.log('[RECOVER] New client created. Calling initialize()...');
       startInitTimeout(generation);
@@ -531,6 +563,7 @@ takeSingleInstanceLock();
 console.log(`[STARTUP] WhatsApp session "${SESSION_ID}"`);
 pruneBrowserCaches();
 reapOrphanBrowsers();
+cleanStaleProfileLocks();
 const startupGeneration = ++clientGeneration;
 client = createClient(startupGeneration);
 console.log('[STARTUP] Client created. Calling initialize()...');
@@ -588,11 +621,16 @@ app.get('/qr', async (req, res) => {
 
 // simple health and send endpoint example
 app.get('/status', (req, res) => {
+  const ready = isClientUsable();
   res.json({
     status: 'ok',
     sessionId: SESSION_ID,
-    ready: isClientUsable(),
+    ready,
     hasQr: !!lastQrData,
+    loadingPercent: ready ? null : loadingPercent,
+    loadingMessage: ready ? null : loadingMessage,
+    authenticated: ready ? true : isAuthenticated,
+    recovering: isRecovering,
   });
 });
 
@@ -733,9 +771,12 @@ app.post('/send', async (req, res) => {
 
 app.post('/disconnect', async (req, res) => {
   try {
-    if (client) {
+    if (client && isClientUsable()) {
       try {
-        await client.logout();
+        await Promise.race([
+          client.logout(),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('logout() timed out')), 5000)),
+        ]);
       } catch (err) {
         console.log('Logout warning:', err.message);
       }
