@@ -55,7 +55,9 @@ const AUTH_PATH = path.join(__dirname, '.wwebjs_auth');
 const SESSION_ID = String(process.env.WHATSAPP_SESSION_ID || 'whatsapp-session').replace(/[^a-zA-Z0-9_-]/g, '') || 'whatsapp-session';
 const SESSION_AUTH_PATH = path.join(AUTH_PATH, `session-${SESSION_ID}`);
 const WEB_CACHE_PATH = path.join(__dirname, '.wwebjs_cache', SESSION_ID);
-const INIT_TIMEOUT_MS = 180000; // 3 دقائق كحد أقصى لانتظار QR أو ready بدلاً من 90 ثانية
+const INIT_TIMEOUT_MS = Math.max(60000, Number(process.env.WHATSAPP_INIT_TIMEOUT_MS) || 300000); // 5 دقائق كحد أقصى بدون تقدّم
+const INIT_MAX_TIMEOUT_MS = Math.max(INIT_TIMEOUT_MS, Number(process.env.WHATSAPP_INIT_MAX_TIMEOUT_MS) || 600000); // 10 دقائق سقف إجمالي للتهيئة
+const STARTUP_DELAY_MS = Math.max(0, Number(process.env.STARTUP_DELAY_MS) || 0);
 const BROWSER_RECYCLE_MS = 24 * 60 * 60 * 1000;
 const BROWSER_RSS_CHECK_MS = 10 * 60 * 1000;
 const BROWSER_PSS_LIMIT_MB = 2000;
@@ -64,17 +66,20 @@ const MEMORY_STRIKES_REQUIRED = 2;
 const WATCHDOG_STRIKES_REQUIRED = 2;
 const LOCK_PATH = path.join(__dirname, `.massar-whatsapp-${SESSION_ID}.lock`);
 let initTimer = null;
+let startupTimer = null;
+let initStartedAt = 0;
+let initRetryCount = 0;
 let clientGeneration = 0;
 let memoryWatchNotBefore = 0;
 let memoryStrikes = 0;
 let watchdogStrikes = 0;
 
-// كاش Chrome المؤقت فقط. IndexedDB فيه الجلسة، ومسحه بيفرض مزامنة كاملة أو تسجيل خروج.
+// كاش Chrome المؤقت فقط. لا تمسح IndexedDB (الجلسة) ولا Service Worker/CacheStorage
+// حتى لا يبقى sw.js مسجّلاً بكاش مفقود ولا يعيد المتصفح تحميل الحزم كاملة عند كل إقلاع.
 const DISPOSABLE_CACHE_DIRS = [
   'Cache',
   'Code Cache',
   'GPUCache',
-  'Service Worker/CacheStorage',
 ];
 
 function pruneBrowserCaches() {
@@ -274,7 +279,7 @@ function createClient(generation) {
   const isCurrent = () => generation === clientGeneration;
   const newClient = new Client({
     authStrategy: new LocalAuth({ clientId: SESSION_ID, dataPath: AUTH_PATH }),
-    authTimeoutMs: 180000, // منع خطأ المهلة 30000ms في سيرفرات الـ VPS
+    authTimeoutMs: INIT_TIMEOUT_MS, // منع خطأ المهلة 30000ms في سيرفرات الـ VPS
     takeoverOnConflict: true,
     takeoverTimeoutMs: 0,
     puppeteer: {
@@ -296,7 +301,7 @@ function createClient(generation) {
         '--disable-background-timer-throttling',
         '--disable-backgrounding-occluded-windows',
       ],
-      timeout: 180000,
+      timeout: INIT_TIMEOUT_MS,
     },
     webVersionCache: {
       type: 'local',
@@ -308,8 +313,12 @@ function createClient(generation) {
     if (!isCurrent()) return;
     console.log(`[LOADING] ${percent}% - ${message}`);
     const parsed = Number(percent);
+    const changed = Number.isFinite(parsed) && parsed !== loadingPercent;
     loadingPercent = Number.isFinite(parsed) ? parsed : null;
     loadingMessage = message ? String(message) : null;
+    if (changed && initTimer) {
+      resetInitTimeout(generation, false);
+    }
   });
 
   newClient.on('qr', (qr) => {
@@ -321,6 +330,7 @@ function createClient(generation) {
     loadingPercent = null;
     loadingMessage = null;
     isAuthenticated = false;
+    initRetryCount = 0;
     // QR ظهر — لغي التايم آوت
     clearInitTimeout();
   });
@@ -332,6 +342,9 @@ function createClient(generation) {
     if (loadingPercent === null || loadingPercent < 100) {
       loadingPercent = 100;
     }
+    if (initTimer) {
+      resetInitTimeout(generation, false);
+    }
   });
 
   newClient.on('ready', () => {
@@ -342,6 +355,7 @@ function createClient(generation) {
     loadingPercent = null;
     loadingMessage = null;
     isAuthenticated = true;
+    initRetryCount = 0;
     memoryStrikes = 0;
     watchdogStrikes = 0;
     memoryWatchNotBefore = Date.now() + BROWSER_SETTLE_MS;
@@ -435,15 +449,32 @@ function clearInitTimeout() {
   }
 }
 
-function startInitTimeout(generation) {
+function nextRetryDelayMs() {
+  const delay = Math.min(30000, 3000 * (2 ** Math.min(initRetryCount, 4)));
+  initRetryCount += 1;
+  return delay;
+}
+
+function resetInitTimeout(generation, resetStart = false) {
+  if (generation !== clientGeneration || isClientUsable()) return;
+  if (resetStart || !initStartedAt) {
+    initStartedAt = Date.now();
+  }
+  const remainingMax = INIT_MAX_TIMEOUT_MS - (Date.now() - initStartedAt);
+  if (remainingMax <= 0) return;
+  const waitMs = Math.min(INIT_TIMEOUT_MS, remainingMax);
   clearInitTimeout();
   initTimer = setTimeout(() => {
-    if (generation !== clientGeneration || isClientUsable()) return;
-    console.error('[TIMEOUT] client.initialize() took too long. Retrying without deleting session...');
+    if (generation !== clientGeneration || isClientUsable() || shuttingDown) return;
+    console.error('[TIMEOUT] client.initialize() took too long. Retrying without deleting session or browser cache...');
     // المهلة تخص التهيئة المعلّقة. رفع القفل هنا يسمح للمحاولة التالية أن تكمل.
     isRecovering = false;
-    recoverSession(false);
-  }, INIT_TIMEOUT_MS);
+    recoverSession(false, { retryDelayMs: nextRetryDelayMs() });
+  }, waitMs);
+}
+
+function startInitTimeout(generation) {
+  resetInitTimeout(generation, true);
 }
 
 async function destroyClientWithTimeout(activeClient, timeoutMs = 8000) {
@@ -454,13 +485,15 @@ async function destroyClientWithTimeout(activeClient, timeoutMs = 8000) {
   ]);
 }
 
-async function recoverSession(forceClean = false) {
+async function recoverSession(forceClean = false, options = {}) {
+  const { pruneCache = false, retryDelayMs = 3000 } = options;
   // منع تشغيل عمليات استعادة متعددة بنفس الوقت (إلا إذا طُلب مسح الجلسة قسراً مثل /disconnect)
   if (shuttingDown || (isRecovering && !forceClean)) {
     console.log('[RECOVER] Recovery already in progress, skipping...');
     return;
   }
   isRecovering = true;
+  if (forceClean) initRetryCount = 0;
   const generation = ++clientGeneration;
   lastQrData = null;
   loadingPercent = null;
@@ -498,15 +531,19 @@ async function recoverSession(forceClean = false) {
     }
   }
 
-  pruneBrowserCaches();
+  // لا نمسح الكاش عند TIMEOUT أو الإقلاع حتى لا يضطر Chromium لإعادة تحميل حزم واتساب من الصفر.
+  if (pruneCache && !forceClean) {
+    pruneBrowserCaches();
+  }
 
   // إعادة المحاولة بالاحتفاظ بالجلسة المخزنة
-  console.log('[RECOVER] Reinitializing client in 3 seconds...');
+  const delayMs = forceClean ? 3000 : retryDelayMs;
+  console.log(`[RECOVER] Reinitializing client in ${Math.round(delayMs / 1000)} seconds...`);
   setTimeout(() => {
     if (generation !== clientGeneration || shuttingDown) return;
     try {
       reapOrphanBrowsers();
-  cleanStaleProfileLocks();
+      cleanStaleProfileLocks();
       client = createClient(generation);
       console.log('[RECOVER] New client created. Calling initialize()...');
       startInitTimeout(generation);
@@ -515,25 +552,35 @@ async function recoverSession(forceClean = false) {
         console.error('[RECOVER] Initialize failed:', err?.message);
         clearInitTimeout();
         isRecovering = false;
+        const failDelay = nextRetryDelayMs();
         setTimeout(() => {
-          if (generation === clientGeneration && !shuttingDown) recoverSession(false);
-        }, 10000);
+          if (generation === clientGeneration && !shuttingDown) {
+            recoverSession(false, { retryDelayMs: failDelay });
+          }
+        }, failDelay);
       });
     } catch (err) {
       if (generation !== clientGeneration || shuttingDown) return;
       console.error('[RECOVER] Create client failed:', err?.message);
       isRecovering = false;
+      const failDelay = nextRetryDelayMs();
       setTimeout(() => {
-        if (generation === clientGeneration && !shuttingDown) recoverSession(false);
-      }, 10000);
+        if (generation === clientGeneration && !shuttingDown) {
+          recoverSession(false, { retryDelayMs: failDelay });
+        }
+      }, failDelay);
     }
-  }, 3000);
+  }, delayMs);
 }
 
 async function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(`[SHUTDOWN] ${signal}. Closing Chrome before exit.`);
+  if (startupTimer) {
+    clearTimeout(startupTimer);
+    startupTimer = null;
+  }
   clearInitTimeout();
   const orphanPid = browserPid(client);
   if (client) {
@@ -559,21 +606,34 @@ process.on('SIGTERM', () => {
 // ============================================================
 // أول تشغيل
 // ============================================================
+function startInitialClient() {
+  if (shuttingDown) return;
+  reapOrphanBrowsers();
+  cleanStaleProfileLocks();
+  const startupGeneration = ++clientGeneration;
+  client = createClient(startupGeneration);
+  console.log('[STARTUP] Client created. Calling initialize()...');
+  startInitTimeout(startupGeneration);
+  client.initialize().catch(err => {
+    if (startupGeneration !== clientGeneration || shuttingDown) return;
+    console.error('[STARTUP] Initial client.initialize() failed:', err?.message);
+    clearInitTimeout();
+    isRecovering = false;
+    recoverSession(false, { retryDelayMs: nextRetryDelayMs() });
+  });
+}
+
 takeSingleInstanceLock();
 console.log(`[STARTUP] WhatsApp session "${SESSION_ID}"`);
-pruneBrowserCaches();
-reapOrphanBrowsers();
-cleanStaleProfileLocks();
-const startupGeneration = ++clientGeneration;
-client = createClient(startupGeneration);
-console.log('[STARTUP] Client created. Calling initialize()...');
-startInitTimeout(startupGeneration);
-client.initialize().catch(err => {
-  if (startupGeneration !== clientGeneration) return;
-  console.error('[STARTUP] Initial client.initialize() failed:', err?.message);
-  clearInitTimeout();
-  recoverSession();
-});
+if (STARTUP_DELAY_MS > 0) {
+  console.log(`[STARTUP] Delaying initial browser launch by ${STARTUP_DELAY_MS}ms to avoid concurrent startup spikes.`);
+  startupTimer = setTimeout(() => {
+    startupTimer = null;
+    startInitialClient();
+  }, STARTUP_DELAY_MS);
+} else {
+  startInitialClient();
+}
 
 // إذا ماتت صفحة Chrome بدون حدث disconnected، لا ننتظر مستخدماً ليكتشف العطل.
 // قراءتان متتاليتان حتى لا تُعاد التهيئة بسبب لحظة عابرة أثناء تحميل الصفحة.
@@ -701,7 +761,7 @@ function scheduleRecycle(delayMs) {
       return;
     }
     console.log('[RECYCLE] Recycling the browser to release leaked memory. Session is kept.');
-    recoverSession(false);
+    recoverSession(false, { pruneCache: true });
     scheduleRecycle(BROWSER_RECYCLE_MS);
   }, delayMs);
 }
@@ -725,7 +785,7 @@ setInterval(() => {
   }
   console.error(`[RECYCLE] Chrome is using ${Math.round(usage.mb)}MB ${usage.metric}. Recycling without deleting the session.`);
   memoryStrikes = 0;
-  recoverSession(false);
+  recoverSession(false, { pruneCache: true });
 }, BROWSER_RSS_CHECK_MS);
 
 // simple endpoint to send message (POST: {"to":"phone@c.us","message":"hello"})
